@@ -1,0 +1,14 @@
+# Binaries
+bin/
+producer
+consumer
+
+# Env
+.env
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store

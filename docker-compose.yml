@@ -1,0 +1,206 @@
+name: kafkademo
+
+# ---------------------------------------------------------------------------
+# Shared Kafka (KRaft) configuration for all 3 brokers.
+#
+# Each node runs in COMBINED mode (broker + controller), so no ZooKeeper.
+#   INTERNAL  -> used by containers inside the compose network
+#   EXTERNAL  -> used by apps running on the host (localhost)
+#   CONTROLLER-> KRaft quorum traffic
+# ---------------------------------------------------------------------------
+x-kafka-env: &kafka-env
+  CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:29093,2@kafka-2:29093,3@kafka-3:29093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+  KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,EXTERNAL://0.0.0.0:9092
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  KAFKA_NUM_PARTITIONS: 3
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_LOG_RETENTION_HOURS: 168
+  KAFKA_HEAP_OPTS: "-Xms512M -Xmx512M"
+
+x-kafka-service: &kafka-service
+  image: apache/kafka:3.9.1
+  restart: unless-stopped
+  networks:
+    - kafka-net
+  healthcheck:
+    test: ["CMD-SHELL", "nc -z 127.0.0.1 29092"]
+    interval: 10s
+    timeout: 5s
+    retries: 20
+    start_period: 20s
+
+services:
+  # -------------------------------------------------------------------------
+  # Broker 1
+  # -------------------------------------------------------------------------
+  kafka-1:
+    <<: *kafka-service
+    container_name: kafka-1
+    hostname: kafka-1
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:29092,EXTERNAL://localhost:${KAFKA_PORT_1:-9092}
+    ports:
+      - "${KAFKA_PORT_1:-9092}:9092"
+    volumes:
+      - kafka-1-data:/var/lib/kafka/data
+
+  # -------------------------------------------------------------------------
+  # Broker 2
+  # -------------------------------------------------------------------------
+  kafka-2:
+    <<: *kafka-service
+    container_name: kafka-2
+    hostname: kafka-2
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:29092,EXTERNAL://localhost:${KAFKA_PORT_2:-9093}
+    ports:
+      - "${KAFKA_PORT_2:-9093}:9092"
+    volumes:
+      - kafka-2-data:/var/lib/kafka/data
+
+  # -------------------------------------------------------------------------
+  # Broker 3
+  # -------------------------------------------------------------------------
+  kafka-3:
+    <<: *kafka-service
+    container_name: kafka-3
+    hostname: kafka-3
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:29092,EXTERNAL://localhost:${KAFKA_PORT_3:-9094}
+    ports:
+      - "${KAFKA_PORT_3:-9094}:9092"
+    volumes:
+      - kafka-3-data:/var/lib/kafka/data
+
+  # -------------------------------------------------------------------------
+  # One-shot job: creates the demo topics, then exits.
+  # -------------------------------------------------------------------------
+  kafka-init:
+    image: apache/kafka:3.9.1
+    container_name: kafka-init
+    restart: "no"
+    networks:
+      - kafka-net
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        BOOTSTRAP="kafka-1:29092"
+        echo "==> waiting for kafka cluster to be reachable"
+        until /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$$BOOTSTRAP" --list >/dev/null 2>&1; do
+          echo "    not ready yet, retrying in 3s..."
+          sleep 3
+        done
+
+        create_topic() {
+          local topic="$$1" parts="$$2" rf="$$3"
+          echo "==> creating topic '$$topic' (partitions=$$parts, replication-factor=$$rf)"
+          /opt/kafka/bin/kafka-topics.sh \
+            --bootstrap-server "$$BOOTSTRAP" \
+            --create --if-not-exists \
+            --topic "$$topic" \
+            --partitions "$$parts" \
+            --replication-factor "$$rf"
+        }
+
+        create_topic "$${KAFKA_TOPIC:-demo-topic}" 3 3
+        create_topic "$${KAFKA_TOPIC_2:-demo-events}" 3 3
+
+        echo "==> topics now available:"
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$$BOOTSTRAP" --list
+
+  # -------------------------------------------------------------------------
+  # Kafka UI (kafbat)
+  #   http://localhost:8080
+  # -------------------------------------------------------------------------
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest
+    container_name: kafka-ui
+    restart: unless-stopped
+    networks:
+      - kafka-net
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+    ports:
+      - "${KAFKA_UI_PORT:-8080}:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: kafka-demo
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+      DYNAMIC_CONFIG_ENABLED: "true"
+      KAFKA_UI_ENABLED: "true"
+
+  # -------------------------------------------------------------------------
+  # Optional: run the Go apps inside docker as well.
+  #   docker compose --profile app up -d producer consumer
+  # -------------------------------------------------------------------------
+  producer:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: build/Dockerfile.producer
+    container_name: kafka-producer
+    restart: unless-stopped
+    networks:
+      - kafka-net
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BROKERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-demo-topic}
+      PUBLISH_INTERVAL: ${PUBLISH_INTERVAL:-1s}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+  consumer:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: build/Dockerfile.consumer
+    container_name: kafka-consumer
+    restart: unless-stopped
+    networks:
+      - kafka-net
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BROKERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-demo-topic}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-demo-consumer-group}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+networks:
+  kafka-net:
+    name: kafka-demo-net
+    driver: bridge
+
+volumes:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
