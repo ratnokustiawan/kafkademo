@@ -167,7 +167,11 @@ make failover-all      # keduanya
 
 Script: `scripts/failover-test.sh` (bisa dijalankan ulang kapan saja).
 
-**Skenario A — controller-only mati:**
+Yang diukur tiap langkah: jumlah node hidup, controller leader + epoch,
+anggota quorum, metadata operation (`kafka-topics.sh --describe`), dan
+produce→consume roundtrip.
+
+**Skenario A — controller-only (node-3) mati:**
 
 ```
   baseline:
@@ -179,23 +183,27 @@ Script: `scripts/failover-test.sh` (bisa dijalankan ulang kapan saja).
 
   -> stopping node-3
     nodes running      : 2 / 3
-    controller leader   : 3 (epoch 1)      <-- leader & epoch TIDAK berubah
-    quorum members      : 3=Leader 1=Follower 2=Follower
+    controller leader   : 1 (epoch 2)      <-- election baru (node-3 tadi leader)
+    quorum members      : 1=Leader 2=Follower 3=Follower
     metadata operation  : OK
     produce + consume   : OK
 
   -> restarting node-3 (rejoins the quorum)
     nodes running      : 3 / 3
-    controller leader   : 3 (epoch 1)
+    controller leader   : 1 (epoch 2)
     metadata operation  : OK
     produce + consume   : OK
 ```
 
-Yang terjadi: quorum 3 voter punya majority 2, jadi **tidak ada re-election
-perlu** (leader epoch tetap 1) dan control plane tetap hidup. Metadata
-operation dan produce/consume tetap jalan.
+Yang terjadi: sisa voter = node-1 + node-2 (2 dari 3 → majority tetap
+terpenuhi). Karena node-3 kebetulan sedang jadi **leader**, Raft melakukan
+election baru (leader berubah, epoch +1) — itu normal. Yang penting:
+election-nya **berhasil** dan control plane tetap melayani (metadata
+operation + produce/consume tetap OK, tidak timeout).
 
-**Skenario B — node combined mati (1 broker + 1 controller bareng):**
+Kalau yang mati bukan leader, leader/epoch tidak berubah sama sekali.
+
+**Skenario B — node combined (node-2) mati: 1 broker + 1 controller bareng:**
 sisa voter = node-1 + node-3 (2 dari 3, majority tetap terpenuhi), sisa
 broker = node-1 dengan 1 replica hidup. Produce/consume tetap OK karena
 `min.insync.replicas=1`.

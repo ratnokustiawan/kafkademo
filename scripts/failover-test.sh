@@ -43,7 +43,17 @@ compose() { docker compose -f "$COMPOSE_FILE" "$@"; }
 # NOTE: `docker exec` is used on purpose. `docker compose exec` occasionally
 # leaves the exec session hanging after the command finished, which froze
 # this script. `docker exec` talks to the container directly.
+#
+# IMPORTANT: do NOT use `docker exec -i` here. The `-i` flag keeps stdin
+# attached to the container process, so inside a `while read` loop the command
+# would swallow the remaining lines of the here-string and the loop would
+# only ever check the first partition.
 kafka_exec() {
+  docker exec "$CONTAINER" "$@"
+}
+
+# same, but keeps stdin (only needed by the console producer)
+kafka_exec_stdin() {
   docker exec -i "$CONTAINER" "$@"
 }
 
@@ -105,7 +115,7 @@ roundtrip_ok() {
   offsets=$(kafka_exec /opt/kafka/bin/kafka-get-offsets.sh \
               --bootstrap-server "$BOOTSTRAP" --topic "$TOPIC" --time latest 2>/dev/null)
 
-  if ! printf '%s\n' "$msg" | kafka_exec /opt/kafka/bin/kafka-console-producer.sh \
+  if ! printf '%s\n' "$msg" | kafka_exec_stdin /opt/kafka/bin/kafka-console-producer.sh \
         --bootstrap-server "$BOOTSTRAP" --topic "$TOPIC" >/dev/null 2>&1; then
     echo "PRODUCE FAILED"
     return 1
@@ -158,6 +168,7 @@ run_scenario() {
   container_state
   report
   echo "    $note"
+  echo "    (kalau node yang mati adalah leader, epoch naik karena election baru)"
 
   section "  -> restarting $target (rejoins the quorum)"
   compose start "$target" >/dev/null 2>&1
@@ -182,8 +193,13 @@ if [ "$MODE" = "combined" ] || [ "$MODE" = "all" ]; then
 fi
 
 section "DONE"
-echo "  The controller quorum survived the failure: the leader never changed,"
-echo "  the epoch never moved, and metadata + produce/consume kept working."
+echo "  The controller quorum survived the failure: the remaining voters still"
+echo "  had the majority (2 of 3), so the cluster kept its control plane and"
+echo "  metadata + produce/consume kept working."
+echo
+echo "  Note: if the node that dies WAS the leader, a new leader is elected"
+echo "  (leader epoch +1). That is normal Raft behaviour - the important part"
+echo "  is that the election succeeds because the majority is still there."
 echo
 echo "  Compare with the 2 controller stack (docker-compose-2broker.yml):"
 echo "  losing one of its 2 controllers loses the controller majority, the"
